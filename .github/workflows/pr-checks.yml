@@ -1,0 +1,109 @@
+# Pull request checks for Realm Keeper.
+#
+# Runs on every pull request into develop or main. It deploys nothing and
+# uses no repository secrets: the tests run against a throwaway local
+# Supabase stack that exists only for the length of the run.
+
+name: PR checks
+
+on:
+  pull_request:
+    branches: [develop, main]
+
+# Read-only token. Never switch this workflow to pull_request_target: the
+# repo is public, so that would hand write access to code from forks.
+permissions:
+  contents: read
+
+# A new push to the same pull request cancels the run that is still going.
+concurrency:
+  group: pr-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    name: Lint, type-check and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Type-check
+        run: npm run type-check
+
+      - name: Build
+        run: npm run build
+
+  database:
+    name: Migrations, types and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            frontend/package-lock.json
+
+      # The root install brings the Supabase CLI, Vitest and dotenv.
+      - name: Install root dependencies
+        run: npm ci
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      # Starts a local stack in Docker on the runner and applies every file
+      # in supabase/migrations from scratch. A migration that fails here
+      # would also fail in production.
+      - name: Start local Supabase
+        run: npx supabase start -x studio,imgproxy,edge-runtime,logflare,vector,supavisor
+
+      # Hands the local stack's URL and keys to the tests. These keys belong
+      # to the throwaway stack only; nothing here is a real secret.
+      - name: Point the tests at the local stack
+        run: |
+          eval "$(npx supabase status -o env)"
+          if [ -z "${API_URL:-}" ] || [ -z "${PUBLISHABLE_KEY:-}" ] || [ -z "${SECRET_KEY:-}" ]; then
+            echo "::error::supabase status did not print API_URL, PUBLISHABLE_KEY and SECRET_KEY."
+            npx supabase status
+            exit 1
+          fi
+          {
+            echo "SUPABASE_URL=$API_URL"
+            echo "SUPABASE_PUBLISHABLE_KEY=$PUBLISHABLE_KEY"
+            echo "SUPABASE_SECRET_KEY=$SECRET_KEY"
+          } >> "$GITHUB_ENV"
+
+      # Fails if someone changed the schema but didn't regenerate and commit
+      # frontend/src/types/database.generated.ts (npm run types:local).
+      - name: Check generated types are up to date
+        run: |
+          npm run types:local
+          if ! git diff --exit-code -- frontend/src/types/database.generated.ts; then
+            echo "::error file=frontend/src/types/database.generated.ts::Generated types are out of date. Run npm run types:local and commit the result."
+            exit 1
+          fi
+
+      - name: Run tests
+        working-directory: frontend
+        run: npm test
